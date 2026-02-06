@@ -26,21 +26,42 @@ Commit message:
 [Enter] Accept  [e] Edit  [r] Regenerate  [c] Cancel
 ```
 
-## Install
+## Install (one command)
 
 ```bash
-# Download and install
-curl -fsSL https://raw.githubusercontent.com/rohitg00/git-ai/main/git-ai -o ~/.local/bin/git-ai
-chmod +x ~/.local/bin/git-ai
-
-# Ensure ~/.local/bin is in PATH (add to ~/.zshrc or ~/.bashrc)
-export PATH="$HOME/.local/bin:$PATH"
-
-# Set your free Groq API key
-export GROQ_API_KEY="your-key-here"
+curl -fsSL https://raw.githubusercontent.com/rohitg00/git-ai/main/install.sh | bash
 ```
 
-Get your free API key at [console.groq.com](https://console.groq.com) → API Keys → Create.
+That's it. The installer:
+- Downloads `git-ai` to `~/.local/bin/`
+- Makes it executable
+- Adds `~/.local/bin` to your PATH if needed
+- Tells you exactly what to do next
+
+Then add your free Groq API key:
+
+```bash
+export GROQ_API_KEY="your-key-here"  # add to ~/.zshrc or ~/.bashrc
+```
+
+Get your free key at [console.groq.com](https://console.groq.com) → API Keys → Create (no credit card needed).
+
+<details>
+<summary>Manual install</summary>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rohitg00/git-ai/main/git-ai -o ~/.local/bin/git-ai
+chmod +x ~/.local/bin/git-ai
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+</details>
+
+### Uninstall
+
+```bash
+rm ~/.local/bin/git-ai
+```
 
 ## How it works
 
