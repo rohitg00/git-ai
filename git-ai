@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# git-ai — AI-powered git commit & push using Groq (free, fast)
+#
+# Usage:
+#   git-ai                  Auto-generate commit message from diff
+#   git-ai "some context"   Use context as hint for AI generation
+#   git-ai --skip           Skip confirmation, commit and push immediately
+#
+# Config (env vars):
+#   GROQ_API_KEY            Required. Free key from console.groq.com
+#   GIT_AI_MODEL            Model to use (default: llama-3.3-70b-versatile)
+#   GIT_AI_MAX_DIFF         Max diff chars sent to API (default: 8000)
+
+set -euo pipefail
+
+# --- Colors ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+RESET='\033[0m'
+
+# --- Config ---
+MODEL="${GIT_AI_MODEL:-llama-3.3-70b-versatile}"
+MAX_DIFF="${GIT_AI_MAX_DIFF:-8000}"
+API_URL="https://api.groq.com/openai/v1/chat/completions"
+
+# --- Parse args ---
+SKIP=false
+CONTEXT=""
+for arg in "$@"; do
+  case "$arg" in
+    --skip) SKIP=true ;;
+    *) CONTEXT="$arg" ;;
+  esac
+done
+
+# --- Helpers ---
+die()  { printf "${RED}error:${RESET} %s\n" "$1" >&2; exit 1; }
+info() { printf "${CYAN}▸${RESET} %s\n" "$1"; }
+ok()   { printf "${GREEN}✔${RESET} %s\n" "$1"; }
+
+cleanup() {
+  git reset HEAD -- . >/dev/null 2>&1 || true
+  printf "\n${YELLOW}Aborted.${RESET}\n"
+  exit 0
+}
+trap cleanup INT
+
+# --- 1. Validate environment ---
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Not a git repository."
+
+for cmd in curl jq; do
+  command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' is required but not installed."
+done
+
+if [[ -z "${GROQ_API_KEY:-}" ]]; then
+  printf "${YELLOW}Missing GROQ_API_KEY.${RESET} Get your free key at:\n"
+  printf "  ${BOLD}https://console.groq.com${RESET} → API Keys → Create\n"
+  printf "  Then: ${GREEN}export GROQ_API_KEY=\"your-key-here\"${RESET}\n"
+  exit 1
+fi
+
+if [[ -z "$(git status --porcelain 2>/dev/null)" ]]; then
+  echo "Nothing to commit."
+  exit 0
+fi
+
+# --- 2. Stage changed files ---
+git add -u
+
+if [[ -z "$(git diff --cached --name-only)" ]]; then
+  echo "Nothing to commit. Untracked files won't be staged — use git add <file> first."
+  exit 0
+fi
+
+# --- 3. Generate AI commit message ---
+generate_message() {
+  local diff_text
+  diff_text=$(git diff --cached -- . ':(exclude)*.lock' ':(exclude)*.min.*' 2>/dev/null | head -c "$MAX_DIFF")
+
+  local truncated=""
+  if [[ ${#diff_text} -ge $MAX_DIFF ]]; then
+    truncated="\n[diff truncated — showing first ${MAX_DIFF} chars]"
+  fi
+
+  local binary_files
+  binary_files=$(git diff --cached --name-only --diff-filter=d | while read -r f; do
+    file -b --mime-encoding "$f" 2>/dev/null | grep -q binary && echo "$f" || true
+  done)
+
+  local binary_note=""
+  if [[ -n "$binary_files" ]]; then
+    binary_note="\nBinary files changed (excluded from diff): ${binary_files//$'\n'/, }"
+  fi
+
+  local context_hint=""
+  if [[ -n "$CONTEXT" ]]; then
+    context_hint="\nContext from developer: ${CONTEXT}"
+  fi
+
+  local system_prompt='You are a git commit message generator. Given a diff, produce a conventional commit message.
+
+Rules:
+- Format: type(scope): description
+- Types: feat, fix, refactor, docs, style, test, chore, perf, ci, build
+- Scope: infer from changed files/directories (optional, omit if unclear)
+- Description: imperative mood, lowercase, no period, max 72 chars
+- For complex changes, add a body after a blank line with bullet points
+- Output ONLY the commit message, nothing else'
+
+  local user_msg="Generate a commit message for this diff:${context_hint}${binary_note}${truncated}
+
+${diff_text}"
+
+  local payload
+  payload=$(jq -n \
+    --arg model "$MODEL" \
+    --arg system "$system_prompt" \
+    --arg user "$user_msg" \
+    '{model: $model, messages: [{role: "system", content: $system}, {role: "user", content: $user}], temperature: 0.3, max_tokens: 256}')
+
+  local response
+  response=$(curl -s --max-time 15 "$API_URL" \
+    -H "Authorization: Bearer $GROQ_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$payload" 2>/dev/null) || return 1
+
+  local msg
+  msg=$(echo "$response" | jq -r '.choices[0].message.content // empty' 2>/dev/null) || return 1
+
+  if [[ -z "$msg" ]]; then
+    local err
+    err=$(echo "$response" | jq -r '.error.message // empty' 2>/dev/null)
+    [[ -n "$err" ]] && printf "${RED}API error:${RESET} %s\n" "$err" >&2
+    return 1
+  fi
+
+  msg=$(echo "$msg" | sed '/^```/d')
+  echo "$msg"
+}
+
+# --- 4. Display diff summary ---
+show_summary() {
+  printf "\n${BOLD}Changes to commit:${RESET}\n"
+
+  git diff --cached --stat --color=always | while IFS= read -r line; do
+    printf "  %s\n" "$line"
+  done
+
+  printf "\n${BOLD}Commit message:${RESET}\n"
+  printf "${BLUE}┌─────────────────────────────────────────────┐${RESET}\n"
+  echo "$1" | while IFS= read -r line; do
+    printf "${BLUE}│${RESET} ${GREEN}%s${RESET}\n" "$line"
+  done
+  printf "${BLUE}└─────────────────────────────────────────────┘${RESET}\n"
+}
+
+# --- 5. Commit and push ---
+do_commit_push() {
+  local msg="$1"
+  local subject body
+
+  subject=$(echo "$msg" | head -1)
+  body=$(echo "$msg" | tail -n +3)
+
+  if [[ -n "$body" ]]; then
+    git commit -m "$subject" -m "$body"
+  else
+    git commit -m "$subject"
+  fi
+
+  local branch
+  branch=$(git branch --show-current)
+
+  if ! git push 2>/dev/null; then
+    info "Setting upstream and pushing..."
+    git push --set-upstream origin "$branch"
+  fi
+
+  local hash
+  hash=$(git rev-parse --short HEAD)
+  printf "\n${GREEN}${BOLD}✔ Pushed!${RESET} ${DIM}${hash}${RESET} → ${CYAN}${branch}${RESET}\n"
+  printf "  ${DIM}%s${RESET}\n" "$subject"
+}
+
+# --- Main flow ---
+info "Generating commit message..."
+MSG=$(generate_message) || {
+  printf "${YELLOW}AI generation failed.${RESET}\n"
+  printf "Enter commit message manually: "
+  read -r MSG
+  [[ -z "$MSG" ]] && cleanup
+}
+
+if $SKIP; then
+  show_summary "$MSG"
+  do_commit_push "$MSG"
+  exit 0
+fi
+
+while true; do
+  show_summary "$MSG"
+  printf "\n${DIM}[Enter]${RESET} Accept  ${DIM}[e]${RESET} Edit  ${DIM}[r]${RESET} Regenerate  ${DIM}[c]${RESET} Cancel\n"
+  printf "> "
+  read -rsn1 choice
+  echo
+
+  case "$choice" in
+    "")
+      do_commit_push "$MSG"
+      exit 0
+      ;;
+    e|E)
+      tmpfile=$(mktemp /tmp/git-ai-msg.XXXXXX)
+      echo "$MSG" > "$tmpfile"
+      ${EDITOR:-${VISUAL:-vim}} "$tmpfile"
+      MSG=$(cat "$tmpfile")
+      rm -f "$tmpfile"
+      [[ -z "$MSG" ]] && cleanup
+      ;;
+    r|R)
+      info "Regenerating..."
+      MSG=$(generate_message) || {
+        printf "${YELLOW}Regeneration failed. Keeping previous message.${RESET}\n"
+      }
+      ;;
+    c|C)
+      cleanup
+      ;;
+    *)
+      ;;
+  esac
+done
